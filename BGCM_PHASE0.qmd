@@ -1,0 +1,693 @@
+---
+title: "FINAL BAYESIAN GCM (Phase 0)"
+format: pdf
+editor: visual
+editor_options: 
+  chunk_output_type: inline
+---
+
+# PHASE 0: PRE-ANALYSIS FOUNDATIONS (Weeks 1-2)
+
+##PART 1: Data Preparation and Understanding
+
+```{r setup, echo=FALSE, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(brms)
+library(dagitty)
+library(ggdag)
+library(kableExtra)
+library(naniar)
+library(stringr)
+library(purrr)
+library(tibble)
+```
+
+### Data Loading and Initial Checks
+
+```{r load_data, cache=TRUE}
+biochem_data <- read.csv("2025-09-05142333_data-set_biochemical.csv")
+socio_data <- read.csv("2025-11-18072406_data-set_socio.csv")
+
+cat("=== ORIGINAL DATA DIMENSIONS ===\n")
+cat("Biochemical data:", nrow(biochem_data), "rows ×", ncol(biochem_data), "columns\n")
+cat("Sociodemographic data:", nrow(socio_data), "rows ×", ncol(socio_data), "columns\n\n")
+```
+
+### Standardize Keys and Check for Duplicates
+
+```{r standardize_keys, cache=TRUE}
+# Standardize key variables
+biochem_data <- biochem_data %>% 
+  mutate(
+    hhnum = as.character(hhnum),
+    member_code = str_pad(as.character(member_code), width = 2, pad = "0"),
+    enns_year = as.integer(enns_year),
+    regcode = as.integer(regcode),
+    provhuc = as.integer(provhuc))
+
+socio_data <- socio_data %>% 
+  mutate(
+    hhnum = as.character(hhnum),
+    member_code = str_pad(as.character(member_code), width = 2, pad = "0", side = "left")
+  )
+
+cat("=== KEY STANDARDIZATION ===\n")
+cat("Biochem unique household-member combinations:", 
+    n_distinct(biochem_data %>% select(hhnum, member_code)), "\n")
+cat("Socio unique household-member combinations:", 
+    n_distinct(socio_data %>% select(hhnum, member_code)), "\n\n")
+```
+
+```{r check_duplicates, cache=TRUE}
+biochem_dupes <- biochem_data %>% 
+  group_by(hhnum, member_code) %>% 
+  filter(n() > 1) %>% 
+  ungroup()
+
+socio_dupes <- socio_data %>% 
+  group_by(hhnum, member_code) %>% 
+  filter(n() > 1) %>% 
+  ungroup()
+
+cat("=== DUPLICATE CHECK ===\n")
+cat("Biochem duplicates:", nrow(biochem_dupes), "\n")
+cat("Socio duplicates:", nrow(socio_dupes), "\n\n")
+
+# Remove duplicates if they exist
+if(nrow(biochem_dupes) > 0) {
+  biochem_data <- biochem_data %>% 
+    distinct(hhnum, member_code, .keep_all = TRUE)
+  cat("Removed", nrow(biochem_dupes), "duplicate rows from biochem_data\n")
+}
+
+if(nrow(socio_dupes) > 0) {
+  socio_data <- socio_data %>% 
+    distinct(hhnum, member_code, .keep_all = TRUE)
+  cat("Removed", nrow(socio_dupes), "duplicate rows from socio_data\n")
+}
+```
+
+### Merge Datasets (Using LEFT JOIN to Keep All Biochem Records)
+
+```{r merge_datasets, cache=TRUE}
+# Use LEFT JOIN to keep all biochem records
+merged_data <- biochem_data %>% 
+  left_join(socio_data, by = c("hhnum", "member_code"), suffix = c("_biochem", "_socio"))
+
+cat("\n=== MERGE RESULTS (LEFT JOIN) ===\n")
+cat("Merged data dimensions:", nrow(merged_data), "rows ×", ncol(merged_data), "columns\n")
+cat("Rows retained from biochem:", nrow(merged_data), "out of", nrow(biochem_data), "\n")
+
+# Check matching statistics
+biochem_keys <- biochem_data %>% select(hhnum, member_code) %>% mutate(in_biochem = TRUE)
+socio_keys <- socio_data %>% select(hhnum, member_code) %>% mutate(in_socio = TRUE)
+key_comparison <- full_join(biochem_keys, socio_keys, by = c("hhnum", "member_code"))
+
+cat("\n=== KEY MATCHING DIAGNOSTIC ===\n")
+cat("Records only in biochem (no socio match):", sum(is.na(key_comparison$in_socio)), "\n")
+cat("Records only in socio (no biochem match):", sum(is.na(key_comparison$in_biochem)), "\n")
+cat("Records in BOTH datasets:", sum(!is.na(key_comparison$in_biochem) & !is.na(key_comparison$in_socio)), "\n\n")
+
+glimpse(merged_data)
+
+```
+
+### Create Analysis Dataset with ALL Required Variables
+
+```{r create_analysis_dataset, cache=TRUE}
+cat("\n=== CREATING ANALYSIS DATASET ===\n")
+cat("Mapping variables from biochem and socio datasets...\n\n")
+
+analysis_data <- merged_data %>% 
+  rename_with(~tolower(.x)) %>% 
+  mutate(
+    # === BIOMARKERS ===
+    uic_raw = as.numeric(uic),
+    log_uic = ifelse(!is.na(uic_raw) & uic_raw > 0, log(uic_raw), NA_real_), 
+    z_log_uic = (log_uic - mean(log_uic, na.rm = TRUE)) / sd(log_uic, na.rm = TRUE),
+    iodine_status = case_when(
+      is.na(uic_raw) ~ NA_character_,
+      uic_raw < 100 ~ "Insufficient",
+      uic_raw < 200 ~ "Adequate",
+      uic_raw < 300 ~ "Above requirement",
+      TRUE ~ "Excessive"
+    ),
+    iodine_status = factor(iodine_status,
+                           levels = c("Insufficient","Adequate","Above requirement","Excessive")),
+  
+    
+    hemoglobin = as.numeric(hemoglobin),
+    serum_retinol = as.numeric(vita),
+
+    
+    # === CONTEXTUAL COVARIATES ===
+    age = as.numeric(age),
+    
+    sex = case_when(
+      sex == 1 ~ "Male",
+      sex == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ),
+    sex = as.factor(sex),
+    education = as.numeric(educ),
+    
+
+    # === SPATIAL CONTENT ===
+    province_code = as.numeric(provhuc_socio),
+    region = factor(regcode_socio),
+    rep_prov = as.character(rep_prov_socio),
+    
+    # === SURVEY DESIGN ===
+    psu = as.character(ms_psucode_biochem),
+    weight = as.numeric(fwgti_natl2_var),
+
+    # === TIME ===
+    survey_year = as.numeric(enns_year_socio)
+  ) %>% 
+  select(
+    hhnum, member_code,
+    uic_raw, log_uic,
+    hemoglobin, serum_retinol,
+    age, sex, education,
+    province_code, region, rep_prov,
+    psu, weight,
+    survey_year
+  )
+
+cat("=== ANALYSIS DATASET CREATED ===\n")
+cat("Dimensions:", nrow(analysis_data), "rows x", ncol(analysis_data), "columns\n\n")
+
+# Sanity checks
+cat("--- PSU (first 5 values): ---\n")
+print(head(analysis_data$psu, 5))
+
+cat("\n--- Weight summary: ---\n")
+print(summary(analysis_data$weight))
+cat("Weight sum (should approximate PH population ~110M):",
+    format(sum(analysis_data$weight, na.rm = TRUE), big.mark = ","), "\n")
+
+cat("\n--- Iodine status distribution: ---\n")
+print(table(analysis_data$iodine_status, useNA = "ifany"))
+
+cat("\n--- Sex distribution: ---\n")
+print(table(analysis_data$sex, useNA = "ifany"))
+
+cat("\n--- Survey year distribution: ---\n")
+print(table(analysis_data$survey_year))
+
+```
+
+```{r, cache=TRUE}
+cat("\n=== SERUM RETINOL MISSINGNESS ASSESSMENT ===\n")
+sr_missing <- sum(is.na(analysis_data$serum_retinol))
+sr_pct     <- round(sr_missing / nrow(analysis_data) * 100, 1)
+cat("Serum retinol missing:", sr_missing, "(", sr_pct, "%)\n")
+cat("Complete cases with serum retinol:", nrow(analysis_data) - sr_missing, "\n")
+
+# Missingness by survey year — useful for limitation discussion
+sr_by_year <- analysis_data %>%
+  group_by(survey_year) %>%
+  summarise(
+    n = n(),
+    sr_missing = sum(is.na(serum_retinol)),
+    sr_pct_missing = round(mean(is.na(serum_retinol)) * 100, 1),
+    .groups = "drop"
+  )
+cat("\nSerum retinol missingness by survey year:\n")
+print(sr_by_year)
+
+# Limitation statement (print to include in RMD as inline text):
+cat("\nLIMITATION:\n")
+cat(sprintf(
+  "Serum retinol was excluded from the primary outcome model due to %d missing values (%s%% of the analytical sample). This level of missingness exceeds the threshold for complete-case analysis and would require multiple imputation for valid inference. Imputation of serum retinol is recommended in future work.\n",
+  sr_missing, sr_pct
+))
+
+```
+```{r}
+# Replace `df` with your analysis dataframe name
+# sex variable: assume `sex` coded 1=Male, 2=Female or similar; adjust as needed
+library(dplyr)
+
+# Per-year sex counts and percentages
+analysis_data %>%
+  group_by(survey_year, sex) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(survey_year) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  arrange(survey_year, desc(n)) -> sex_by_year
+
+print(sex_by_year)
+
+# Per-year age summary
+analysis_data %>%
+  group_by(survey_year) %>%
+  summarise(
+    n = n(),
+    mean_age = mean(age, na.rm = TRUE),
+    sd_age = sd(age, na.rm = TRUE),
+    median_age = median(age, na.rm = TRUE),
+    min_age = min(age, na.rm = TRUE),
+    max_age = max(age, na.rm = TRUE),
+    .groups = "drop"
+  ) -> age_by_year
+
+print(age_by_year)
+
+```
+
+### Document Missingness
+
+```{r missingness_summary, cache=TRUE}
+cat("\n=== MISSINGNESS SUMMARY ===\n\n")
+
+# Overall missingness
+missing_summary <- analysis_data %>% 
+  summarise(across(everything(), ~sum(is.na(.)))) %>% 
+  pivot_longer(everything(), names_to = "variable", values_to = "missing_count") %>% 
+  mutate(
+    missing_percent = round((missing_count / nrow(analysis_data)) * 100, 2),
+    present_count = nrow(analysis_data) - missing_count,
+    present_percent = round(100 - missing_percent, 2)
+  ) %>% 
+  arrange(desc(missing_count))
+
+print(missing_summary %>% 
+        kable(format = "html", caption = "Missing Data Summary") %>% 
+        kable_styling(bootstrap_options = c("striped", "hover", "condensed")))
+
+# Categorize by variable type
+cat("\n=== MISSINGNESS BY VARIABLE TYPE ===\n\n")
+
+# UIC is the exposure, Hb as outcome
+biomarker_vars <- c("uic_raw", "log_uic", "hemoglobin", "serum_retinol")
+time_vars <- c("survey_year")
+context_vars <- c("age", "sex", "education", "region", "province_code")
+survey_vars <- c("psu", "weight")
+
+
+missingness_by_type <- list(
+  "Biomarkers" = missing_summary %>% filter(variable %in% biomarker_vars),
+  "Temporal Variable" = missing_summary %>% filter(variable %in% time_vars),
+  "Contextual Covariates" = missing_summary %>% filter(variable %in% context_vars),
+  "Survey Design Variables" = missing_summary %>% filter(variable %in% survey_vars)
+)
+
+for(type in names(missingness_by_type)) {
+  cat(paste0("\n", type, ":\n"))
+  print(missingness_by_type[[type]] %>% select(variable, missing_count, missing_percent))
+}
+```
+
+```{r missingness_patterns, cache=TRUE}
+# Missingness patterns for key variables
+cat("\n=== MISSINGNESS PATTERNS ===\n\n")
+
+key_vars <- c(
+  "uic_raw",
+  "log_uic",
+  "hemoglobin",
+  "serum_retinol",
+  "survey_year",
+  "age",
+  "sex"
+)
+
+pattern_data <- analysis_data %>% 
+  select(all_of(key_vars)) %>% 
+  mutate(across(everything(), ~ifelse(is.na(.), "Missing", "Present")))
+
+cat("Cross-tabulation of missingness:\n")
+
+cat("UIC missing by survey year:\n")
+print(table(
+  Year = analysis_data$survey_year,
+  UIC  = ifelse(is.na(analysis_data$uic_raw), "Missing", "Present"),
+  useNA = "ifany"
+))
+
+cat("\nHb missing by survey year:\n")
+print(table(
+  Year = analysis_data$survey_year,
+  Hb  = ifelse(is.na(analysis_data$hemoglobin), "Missing", "Present"),
+  useNA = "ifany"
+))
+
+cat("\nComplete cases analysis:\n")
+cat("Rows with complete UIC:", sum(!is.na(analysis_data$uic_raw)), "\n")
+cat("Rows with complete Hb:", sum(!is.na(analysis_data$hemoglobin)), "\n")
+cat("Rows with complete UIC + Hb:", 
+    sum(!is.na(analysis_data$uic_raw) & !is.na(analysis_data$hemoglobin)), "\n")
+cat("Rows complete for key vars:", 
+    sum(complete.cases(analysis_data %>% select(all_of(key_vars)))), "\n")
+
+```
+
+```{r visualize_missingness, fig.width=10, fig.height=8, cache=TRUE}
+# Visualize missingness
+cat("\n=== VISUALIZING MISSINGNESS ===\n")
+
+# Downsample the dataset for visualization (e.g., 5000 rows)
+analysis_data_sample <- analysis_data %>%
+  dplyr::slice_sample(n = min(5000, nrow(analysis_data)))
+
+# Upset plot for missingness patterns
+if (requireNamespace("naniar", quietly = TRUE)) {
+  naniar::gg_miss_upset(
+    analysis_data_sample %>% dplyr::select(-dplyr::any_of(c("hhnum","member_code"))),
+    nsets = 10,
+    nintersects = 20
+  )
+}
+
+# Missingness heatmap
+if (requireNamespace("naniar", quietly = TRUE)) {
+  naniar::vis_miss(
+    analysis_data_sample %>% dplyr::select(-dplyr::any_of(c("hhnum","member_code"))),
+    cluster = TRUE
+  ) +
+    labs(title = "Missingness Pattern (Sample)")
+}
+
+```
+
+```{r descriptive_statistics, cache=TRUE}
+cat("\n=== DESCRIPTIVE STATISTICS ===\n\n")
+
+# Continuous variables
+continuous_vars <- c("uic_raw", "log_uic", "hemoglobin", "age", "serum_retinol")
+  
+desc_continuous <- analysis_data %>%
+  select(all_of(continuous_vars)) %>%
+  pivot_longer(everything(), names_to = "variable") %>%
+  group_by(variable) %>%
+  summarise(
+    n            = sum(!is.na(value)),
+    mean         = round(mean(value, na.rm = TRUE), 3),
+    sd           = round(sd(value, na.rm = TRUE), 3),
+    median       = round(median(value, na.rm = TRUE), 3),
+    q25          = round(quantile(value, 0.25, na.rm = TRUE), 3),
+    q75          = round(quantile(value, 0.75, na.rm = TRUE), 3),
+    min          = round(min(value, na.rm = TRUE), 3),
+    max          = round(max(value, na.rm = TRUE), 3),
+    missing      = sum(is.na(value)),
+    pct_missing  = round(mean(is.na(value)) * 100, 1),
+    .groups = "drop"
+  )
+
+# Categorical variables summary
+desc_categorical <- list(
+  sex          = table(analysis_data$sex, useNA = "ifany"),
+  survey_year  = table(analysis_data$survey_year, useNA = "ifany"),
+  region       = table(analysis_data$region, useNA = "ifany"),
+  education    = table(analysis_data$education, useNA = "ifany")
+)
+
+# Combine into one output list
+desc_summary <- list(
+  continuous  = desc_continuous,
+  categorical = desc_categorical
+)
+
+# Print nicely
+print(desc_summary)
+
+```
+
+### Save Outputs
+
+```{r save_outputs, cache=TRUE}
+# Save datasets
+write.csv(merged_data, "merged_data_complete.csv")
+write.csv(analysis_data, "analysis_data_final.csv")
+
+# Save missingness report
+missing_summary %>% 
+  write.csv("missingness_report.csv")
+
+cat("\n=== FILES SAVED ===\n")
+cat("✓ merged_data_complete.csv (", nrow(merged_data), "rows)\n")
+cat("✓ analysis_data_final.csv (", nrow(analysis_data), "rows)\n")
+cat("✓ missingness_report.csv\n")
+```
+
+### Summary Report
+
+```{r summary_report, cache=TRUE}
+cat("\n")
+cat(paste(rep("=", 70), collapse = ""), "\n")
+cat("FINAL SUMMARY REPORT (PHASE 0: PRE-ANALYSIS)\n")
+cat(paste(rep("=", 70), collapse = ""), "\n\n")
+
+cat("SAMPLE SIZE:\n")
+cat("  Original merged records:", nrow(merged_data), "\n")
+cat("  Final analysis dataset:", nrow(analysis_data), "\n")
+cat("  Records retained:", round(nrow(analysis_data)/nrow(merged_data)*100, 1), "%\n\n")
+
+cat("KEY VARIABLES STATUS:\n")
+cat("  Exposure (log UIC):", sum(!is.na(analysis_data$log_uic)), "complete (", 
+    round(sum(!is.na(analysis_data$log_uic))/nrow(analysis_data)*100, 1), "%)\n")
+cat("  Outcome (Hemoglobin):", sum(!is.na(analysis_data$hemoglobin)), "complete (", 
+    round(sum(!is.na(analysis_data$hemoglobin))/nrow(analysis_data)*100, 1), "%)\n")
+cat("  Serum Retinol:", sum(!is.na(analysis_data$serum_retinol)), "complete (", 
+    round(sum(!is.na(analysis_data$serum_retinol))/nrow(analysis_data)*100, 1), "%)\n")
+cat("  Survey Year:", sum(!is.na(analysis_data$survey_year)), "complete (", 
+    round(sum(!is.na(analysis_data$survey_year))/nrow(analysis_data)*100, 1), "%)\n\n")
+
+cat("READY FOR BAYESIAN G-COMPUTATION ANALYSIS\n")
+cat(paste(rep("=", 70), collapse = ""), "\n")
+```
+
+## PART 2 : Exploratory Data Analysis
+
+### Distribution and trends
+
+```{r, cache=TRUE}
+# Distribution plots
+p1 <- ggplot(analysis_data %>% filter(!is.na(uic_raw)), aes(x = uic_raw)) +
+  geom_histogram(bins = 60, fill = "grey40") +
+  labs(title = "Distribution of UIC (raw)", x = "UIC", y = "Count") +
+  theme_minimal()
+
+p2 <- ggplot(analysis_data %>% filter(!is.na(log_uic)), aes(x = log_uic)) +
+  geom_histogram(bins = 60, fill = "grey40") +
+  labs(title = "Distribution of log(UIC)", x = "log(UIC)", y = "Count") +
+  theme_minimal()
+
+p3 <- ggplot(analysis_data %>% filter(!is.na(hemoglobin)), aes(x = hemoglobin)) +
+  geom_histogram(bins = 60, fill = "grey40") +
+  labs(title = "Distribution of Hemoglobin", x = "hemoglobin", y = "Count") +
+  theme_minimal()
+
+print(p1); print(p2); print(p3)
+
+# UIC and Hb by survey year
+ggplot(analysis_data %>% filter(!is.na(hemoglobin)),
+       aes(x = factor(survey_year), y = hemoglobin)) +
+  geom_boxplot() +
+  labs(title = "Hemoglobin (Outcome) by Survey Year (Rolling Cross-Sectional)",
+       x = "Survey Year", y = "Hemoglobin") + theme_minimal()
+
+ggplot(analysis_data %>% filter(!is.na(uic_raw)),
+       aes(x = factor(survey_year), y = uic_raw)) +
+  geom_boxplot() +
+  labs(title = "UIC (Exposure) by Survey Year (Rolling Cross-Sectional)",
+       x = "Survey Year", y = "UIC") + theme_minimal()
+
+# log(UIC) vs Hb
+ggplot(analysis_data %>% filter(!is.na(log_uic), !is.na(hemoglobin)),
+       aes(x = log_uic, y = hemoglobin)) +
+  geom_point(alpha = 0.1, size = 0.5) +
+  geom_smooth(method = "lm", color = "blue") +
+  labs(title = "Hemoglobin vs log(UIC)", x = "log(UIC) (Exposure)", y = "Hemoglobin (Outcome)") +
+  theme_minimal()
+
+```
+
+### Mean stats by year
+
+```{r, cache=TRUE}
+year_summary <- analysis_data %>%
+  group_by(survey_year) %>%
+  summarise(
+    mean_uic     = mean(uic_raw, na.rm = TRUE),
+    mean_log_uic = mean(log_uic, na.rm = TRUE),
+    mean_hb      = mean(hemoglobin, na.rm = TRUE),
+    n            = n(),
+    .groups      = "drop"
+  )
+print(year_summary)
+```
+
+### Main plot
+
+```{r, cache=TRUE}
+ggplot(analysis_data %>% filter(!is.na(uic_raw)), 
+       aes(x = factor(survey_year), y = uic_raw)) +
+  geom_boxplot(outlier.alpha = 0.3, outlier.size = 0.8) +
+  labs(
+    title   = "UIC Across Survey Years (Rolling Cross-Sectional)",
+    x       = "Survey Year",
+    y       = "UIC",
+    caption = "Note: 2020 absent due to COVID-19 pandemic interruption."
+  ) +
+  theme_minimal()
+
+ggplot(analysis_data %>% filter(!is.na(hemoglobin)), 
+       aes(x = factor(survey_year), y = hemoglobin)) +
+  geom_boxplot(outlier.alpha = 0.3, outlier.size = 0.8) +
+  labs(
+    title   = "Hemoglobin Across Survey Years (Rolling Cross-Sectional)",
+    x       = "Survey Year",
+    y       = "Hemoglobin",
+    caption = "Note: 2020 absent due to COVID-19 pandemic interruption."
+  ) +
+  theme_minimal()
+```
+
+### Checking overlap (positivity,informal)
+
+```{r, cache=TRUE}
+ggplot(analysis_data %>% filter(!is.na(log_uic)),
+       aes(x = log_uic, fill = factor(survey_year), color = factor(survey_year))) +
+  geom_density(alpha = 0.3) +
+  labs(title = "Exposure Overlap (log UIC) Across Survey Years",
+       x = "log(UIC)", y = "Density",
+       fill = "Survey Year", color = "Survey Year") +
+  theme_minimal()
+```
+
+```{r, cache=TRUE}
+names(analysis_data)
+```
+
+### Pre-causal Documentation (no modelling pa)
+
+Here, the g-computation begins conceptually
+
+```{r causal_estimand, cache=TRUE}
+# Target causal estimand:
+# ACE = E[ Hb | do(UIC = adequate) ] - E[ Hb | do(UIC = deficient) ]
+# Averaged over the observed covariate distribution (age, sex, region, survey year)
+# Interpreted as: the average change in hemoglobin if iodine exposure were
+# shifted from deficient to adequate across the entire population.
+cat("Target estimand: ACE = E[Hb | do(UIC=adequate)] - E[Hb | do(UIC=deficient)]\n")
+cat("Intervention levels will be set at clinically meaningful WHO cutoffs (deficient vs adequate iodine).\n")
+```
+
+-   Even without observing temporal ordering, we define causal effects through potential outcomes under hypothetical exposure interventions.
+
+## PART 3 : Assumption test
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Assume analysis_data_final.csv already loaded
+df <- read.csv("analysis_data_final.csv")
+
+## 1. Positivity check: overlap of UIC across covariates
+ggplot(df, aes(x = log_uic, fill = factor(sex))) +
+  geom_density(alpha = 0.4) +
+  facet_wrap(~survey_year) +
+  labs(title = "Exposure overlap (log UIC) by sex and year",
+       x = "log(UIC)", y = "Density")
+
+## 2. Table: UIC completeness by covariates
+df %>%
+  group_by(survey_year, sex) %>%
+  summarise(
+    n = n(),
+    mean_uic = mean(uic_raw, na.rm = TRUE),
+    pct_missing = mean(is.na(uic_raw))*100
+  )
+
+## 3. Exchangeability check: covariate distribution by exposure strata
+df %>%
+  mutate(uic_group = case_when(
+    uic_raw < 100 ~ "Deficient",
+    uic_raw >= 100 & uic_raw < 200 ~ "Adequate",
+    uic_raw >= 200 ~ "Excess"
+  )) %>%
+  group_by(uic_group, sex) %>%
+  summarise(mean_age = mean(age, na.rm = TRUE),
+            n = n())
+
+## 4. Consistency note: Hb measured consistently
+summary(df$hemoglobin)
+
+```
+## PART 4 : DAG
+
+### Draft DAG (conceptual, no estimation pa)
+
+The Directed Acyclic Graph (DAG) below encodes our causal assumptions about the relationships among urinary iodine concentration (UIC), hemoglobin (Hb), and key covariates. Each arrow represents an assumed causal direction informed by biological and epidemiological evidence.
+
+```{r}
+dag_final <- dagitty("
+dag {
+  log_uic -> hemoglobin
+  SurveyYear -> log_uic
+  SurveyYear -> hemoglobin
+  Region -> log_uic
+  Region -> hemoglobin
+  Age -> log_uic
+  Age -> hemoglobin
+  Sex -> log_uic
+  Sex -> hemoglobin
+}
+")
+plot(dag_final)
+
+# Also ask dagitty what the minimal adjustment set is
+adjustmentSets(dag_final, exposure = "log_uic", outcome = "hemoglobin")
+```
+
+- Covariates include Age, Sex, Region, and Survey Year 
+— all of which are assumed to confound the UIC-Hemoglobin relationship based on biological and epidemiological evidence
+
+```{r}
+# What variables to adjust for to estimate causal effect of log_uic -> Hemoglobin
+adjustmentSets(dag_final,
+               exposure = "log_uic",
+               outcome  = "hemoglobin",
+               effect   = "total")
+
+adjustmentSets(dag_final,
+               exposure = "log_uic",
+               outcome  = "hemoglobin",
+               effect   = "direct")
+
+# Check ALL paths from UIC to Hb
+paths(dag_final,
+      from = "log_uic",
+      to   = "hemoglobin")
+
+# Check ONLY directed (causal) paths
+paths(dag_final,
+      from = "log_uic",
+      to   = "hemoglobin",
+      directed = TRUE)
+
+# Critical check — is Age, Sex, Region, or SurveyYear on any directed path?
+paths(dag_final,
+      from = "Age",
+      to   = "log_uic")
+
+paths(dag_final,
+      from = "Sex",
+      to   = "log_uic")
+
+paths(dag_final,
+      from = "Region",
+      to   = "log_uic")
+
+paths(dag_final,
+      from = "SurveyYear",
+      to   = "log_uic")
+
+```
